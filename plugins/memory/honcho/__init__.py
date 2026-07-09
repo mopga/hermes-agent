@@ -1322,6 +1322,15 @@ class HonchoMemoryProvider(MemoryProvider):
         if not self._manager or not self._session_key:
             return tool_error("Honcho is not active for this session.")
 
+        # Yakov patch 2026-07-08: tool success => reset dialectic backoff so the
+        # next turn's auto-injection (prefetch) fires again immediately instead
+        # of waiting out the additive cadence (3 + empty_streak, capped 3*8=24).
+        # Why: every successful explicit tool call proves the Honcho API is
+        # reachable AND that the agent needs context. The cold-start prefetch
+        # may have failed transiently (oversized query per issue #4889, model
+        # timeout, etc.) but the failed result should not poison subsequent
+        # turns when the agent is actively engaging with Honcho via tools.
+
         try:
             if tool_name == "honcho_profile":
                 peer = args.get("peer", "user")
@@ -1330,10 +1339,12 @@ class HonchoMemoryProvider(MemoryProvider):
                     result = self._manager.set_peer_card(self._session_key, card_update, peer=peer)
                     if result is None:
                         return tool_error("Failed to update peer card.")
+                    self._reset_dialectic_state()
                     return json.dumps({"result": f"Peer card updated ({len(result)} facts).", "card": result})
                 card = self._manager.get_peer_card(self._session_key, peer=peer)
                 if not card:
                     return json.dumps(self._empty_profile_hint(peer))
+                self._reset_dialectic_state()
                 return json.dumps({"result": card})
 
             elif tool_name == "honcho_search":
@@ -1347,6 +1358,7 @@ class HonchoMemoryProvider(MemoryProvider):
                 )
                 if not result:
                     return json.dumps({"result": "No relevant context found."})
+                self._reset_dialectic_state()
                 return json.dumps({"result": result})
 
             elif tool_name == "honcho_reasoning":
@@ -1360,8 +1372,11 @@ class HonchoMemoryProvider(MemoryProvider):
                     reasoning_level=reasoning_level,
                     peer=peer,
                 )
-                # Update cadence tracker so auto-injection respects the gap after an explicit call
-                self._last_dialectic_turn = self._turn_count
+                # Update cadence tracker so auto-injection respects the gap after an
+                # explicit call. The helper also kicks a fresh prefetch so the
+                # next turn's representation/card refresh is available
+                # immediately even after a cold-start auto-inject failure.
+                self._reset_dialectic_state()
                 return json.dumps({"result": result or "No result from Honcho."})
 
             elif tool_name == "honcho_context":
@@ -1383,11 +1398,16 @@ class HonchoMemoryProvider(MemoryProvider):
                         for m in msgs[-5:]  # last 5 for brevity
                     )
                     parts.append(f"## Recent messages\n{msg_str}")
-                return json.dumps({"result": "\n\n".join(parts) or "No context available."})
+                result = "\n\n".join(parts) or "No context available."
+                # context is a successful retrieval — reset streak so the
+                # next prefetch can inject fresh context even after a stale
+                # cold-start cadence window.
+                self._reset_dialectic_state()
+                return json.dumps({"result": result})
 
             elif tool_name == "honcho_conclude":
                 delete_id = (args.get("delete_id") or "").strip()
-                conclusion = args.get("conclusion", "").strip()
+                conclusion = (args.get("conclusion") or "").strip()
                 peer = args.get("peer", "user")
 
                 has_delete_id = bool(delete_id)
@@ -1398,10 +1418,12 @@ class HonchoMemoryProvider(MemoryProvider):
                 if has_delete_id:
                     ok = self._manager.delete_conclusion(self._session_key, delete_id, peer=peer)
                     if ok:
+                        self._reset_dialectic_state()
                         return json.dumps({"result": f"Conclusion {delete_id} deleted."})
                     return tool_error(f"Failed to delete conclusion {delete_id}.")
                 ok = self._manager.create_conclusion(self._session_key, conclusion, peer=peer)
                 if ok:
+                    self._reset_dialectic_state()
                     return json.dumps({"result": f"Conclusion saved for {peer}: {conclusion}"})
                 return tool_error("Failed to save conclusion.")
 
@@ -1410,6 +1432,25 @@ class HonchoMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.error("Honcho tool %s failed: %s", tool_name, e)
             return tool_error(f"Honcho {tool_name} failed: {e}")
+
+    # Yakov patch 2026-07-08: reset dialectic state after a successful tool call.
+    # The reset:
+    #   - zeros the empty_streak (so additive backoff starts fresh)
+    #   - advances _last_dialectic_turn to current turn (so cadence gate fires
+    #     on the next turn, not 3+ minutes later)
+    #   - kicks a background prefetch (queue_prefetch_all) so the next system
+    #     prompt assembly can include fresh representation/peer_card content
+    #     even if the cold-start prefetch had failed.
+    def _reset_dialectic_state(self) -> None:
+        self._dialectic_empty_streak = 0
+        self._last_dialectic_turn = self._turn_count
+        try:
+            if self._manager and self._session_key:
+                # Force a fresh prefetch queue so the next turn's prefetch
+                # reflects any writes the just-completed tool performed.
+                self._manager.queue_prefetch_all(self._session_key)
+        except Exception as _e:
+            logger.debug("Honcho _reset_dialectic_state: queue_prefetch_all failed (non-fatal): %s", _e)
 
     def shutdown(self) -> None:
         for t in (self._prefetch_thread, self._sync_thread):
